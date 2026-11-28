@@ -30,6 +30,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+__version__ = "0.1.1"
+
 JSON_SIZE_LIMIT = 105_000
 RAW_BASE_URL = "https://raw.githubusercontent.com"
 
@@ -383,7 +385,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 def fetch_url(url: str, timeout: int = 15) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "publishpilot/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"publishpilot/{__version__}"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
@@ -440,6 +442,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Hardened preflight, manifest, and read-back verification "
                     "for publishing text files to GitHub.",
     )
+    parser.add_argument("--version", action="version", version=f"publishpilot {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_check = sub.add_parser("check", help="run preflight rules on files")
