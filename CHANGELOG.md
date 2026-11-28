@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-11-28
 
 - Local tools can now read the findings and tell which files were verified, differed, or could not be checked.
+- Check which version is installed from the terminal.
 
 ## 0.1.0 — 2026-10-24
 
