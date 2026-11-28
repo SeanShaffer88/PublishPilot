@@ -45,6 +45,10 @@ python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REP
 Exit codes: `check` and `verify` exit 1 on refusals / mismatches, 0 otherwise,
 2 on usage or I/O errors. Warnings do not fail `check` — review them.
 
+For local AI and scripts, add --json to check and verify to get one JSON
+object with per-file findings/status and counts. Manifest output already uses
+JSON. A deferred verification means no proof of the published file was obtained.
+
 ## Why each rule exists
 
 | Rule | Why |

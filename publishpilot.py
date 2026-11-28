@@ -303,6 +303,14 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     results = [check_file(p, display) for p, display in targets]
 
+    refusals = sum(1 for r in results if r["status"] == "REFUSAL")
+    warnings = sum(1 for r in results if r["status"] == "WARNING")
+    if getattr(args, "json", False):
+        files = [dict(r, findings=[vars(f) for f in r["findings"]]) for r in results]
+        print(json.dumps({"version": 1, "files": files,
+                          "refusals": refusals, "warnings": warnings}))
+        return 1 if refusals else 0
+
     # Table
     print(f"{'File':<50} {'Size':>8} {'JSON':>8} {'Endings':<8} Status")
     print("-" * 90)
@@ -316,8 +324,6 @@ def cmd_check(args: argparse.Namespace) -> int:
                 continue
             print(f"{'':<50} [{f.level.upper()}] {f.message}")
     print("-" * 90)
-    refusals = sum(1 for r in results if r["status"] == "REFUSAL")
-    warnings = sum(1 for r in results if r["status"] == "WARNING")
     print(f"{len(results)} file(s): {refusals} refusal(s), {warnings} warning(s)")
     return 1 if refusals else 0
 
@@ -401,13 +407,22 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"error: cannot read manifest: {exc}", file=sys.stderr)
         return 2
     entries = manifest.get("files", [])
-    print(f"{'File':<50} Result")
-    print("-" * 70)
+    json_output = getattr(args, "json", False)
+    if not json_output:
+        print(f"{'File':<50} Result")
+        print("-" * 70)
     counts = {"match": 0, "mismatch": 0, "deferred": 0}
+    files = []
     for entry in entries:
         result = verify_entry(entry, args.owner, args.repo, args.branch)
         counts[result] += 1
-        print(f"{entry['path']:<50} {result}")
+        if json_output:
+            files.append({"path": entry["path"], "status": result})
+        else:
+            print(f"{entry['path']:<50} {result}")
+    if json_output:
+        print(json.dumps({"version": 1, "files": files, "counts": counts}))
+        return 1 if counts["mismatch"] else 0
     print("-" * 70)
     print(f"{len(entries)} file(s): {counts['match']} match, "
           f"{counts['mismatch']} mismatch, {counts['deferred']} deferred")
@@ -432,6 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--root", default=None, help="root directory (default: cwd)")
     p_check.add_argument("--files-from", choices=["git", "git-tree"], default=None,
                          help="take file list from git ls-files or git ls-tree HEAD")
+    p_check.add_argument("--json", action="store_true", help="Emit machine-readable preflight results")
     p_check.set_defaults(func=cmd_check)
 
     p_man = sub.add_parser("manifest", help="emit a JSON manifest")
@@ -447,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--owner", required=True)
     p_ver.add_argument("--repo", required=True)
     p_ver.add_argument("--branch", default="main")
+    p_ver.add_argument("--json", action="store_true", help="Emit machine-readable verification results")
     p_ver.set_defaults(func=cmd_verify)
 
     return parser

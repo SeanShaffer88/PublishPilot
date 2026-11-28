@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Local tools can now read the findings and tell which files were verified, differed, or could not be checked.
+
 ## 0.1.0 — 2026-10-24
 
 - Initial release.
