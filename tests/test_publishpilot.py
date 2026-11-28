@@ -1,10 +1,15 @@
 import base64
+import contextlib
+import io
+import os
+import subprocess
 import hashlib
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -113,6 +118,7 @@ class TestCheck(TempDirCase):
         result = pp.check_file(p, "empty.py")
         self.assertEqual(result["status"], "WARNING")
 
+    @unittest.skipIf(os.name == "nt", "Windows chmod does not set POSIX execute bits")
     def test_executable_warning(self):
         import os
         import stat
@@ -186,6 +192,27 @@ class TestJsonSize(unittest.TestCase):
         # A quote character expands in JSON encoding.
         self.assertGreater(pp.json_encoded_size('"'), len('"'))
         self.assertEqual(pp.json_encoded_size("abc"), len(json.dumps("abc").encode()))
+
+
+
+class JsonCliTests(TempDirCase):
+    def test_check_json_keeps_refusal_exit_code(self):
+        p = self.write("binary.txt", b"fake\x00binary")
+        proc = subprocess.run([sys.executable, pp.__file__, "check", "--json", str(p)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["refusals"], 1)
+        self.assertEqual(payload["files"][0]["status"], "REFUSAL")
+        self.assertTrue(any(f["level"] == "refusal" for f in payload["files"][0]["findings"]))
+
+    def test_verify_json_distinguishes_deferred_from_mismatch(self):
+        p = self.write("manifest.json", b'{"files":[{"path":"a"},{"path":"b"}]}')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(pp, "verify_entry", side_effect=("mismatch", "deferred")):
+            status = pp.main(["verify", "--json", "--manifest", str(p), "--owner", "owner", "--repo", "repo"])
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out.getvalue())["counts"], {"match": 0, "mismatch": 1, "deferred": 1})
 
 
 if __name__ == "__main__":
