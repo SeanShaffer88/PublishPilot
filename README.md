@@ -1,3 +1,18 @@
+# PublishPilot
+
+Check files before publishing them to GitHub and verify what was uploaded.
+
+**On this page:** [Start here](#start-here) · [Guide](#help-and-reference)
+
+## Start here
+
+Open the guide below for setup and usage.
+
+## Help and reference
+
+<details>
+<summary>Usage and troubleshooting</summary>
+
 ## TL;DR
 
 PublishPilot is a zero-dependency Python 3 CLI that catches the ways publishing
@@ -74,12 +89,19 @@ JSON. A deferred verification means no proof of the published file was obtained.
 - PublishPilot does not publish anything itself. It checks before, and
   verifies after, a publish done by other tooling.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+</details>
+
+<details>
+<summary>Build, tests and automation</summary>
+
 ## Development
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-## License
-
-MIT — see [LICENSE](LICENSE).
+</details>
