@@ -372,7 +372,7 @@ def git_output(root: Path, *args: str) -> bytes:
         raise ValueError("Git command failed; check the repository and commit") from exc
 
 
-def build_commit_manifest(root: Path, revision: str) -> dict:
+def build_commit_manifest(root: Path, revision: str, selected_files: list[str] | None = None) -> dict:
     """Read tree entries and bytes from an immutable commit, never the worktree."""
     top = Path(os.fsdecode(git_output(root, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
     if root != top:
@@ -381,12 +381,31 @@ def build_commit_manifest(root: Path, revision: str) -> dict:
                         revision + "^{commit}").strip().decode("ascii")
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise ValueError("Git returned an invalid commit ID")
+    if selected_files is not None:
+        if not selected_files:
+            raise ValueError("no files selected")
+        for path in selected_files:
+            if (not path or path.startswith("/") or "\\" in path or
+                    any(part in ("", ".", "..") for part in path.split("/"))):
+                raise ValueError(f"invalid repository-relative path: {path!r}")
+        if len(set(selected_files)) != len(selected_files):
+            raise ValueError("duplicate selected path")
+    remaining = set(selected_files) if selected_files is not None else None
     tree = git_output(root, "ls-tree", "-r", "-z", "--full-tree", commit)
     entries = []
     for item in tree.split(b"\0"):
         if not item:
             continue
         meta, name = item.split(b"\t", 1)
+        if remaining is not None:
+            # Git paths are byte strings. Ignore unselected non-UTF-8 paths.
+            try:
+                selected_path = name.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if selected_path not in remaining:
+                continue
+            remaining.remove(selected_path)
         mode, kind, oid = meta.split(b" ")
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             raise ValueError(f"unsupported Git tree entry (symlink or submodule): {os.fsdecode(name)!r}")
@@ -398,6 +417,8 @@ def build_commit_manifest(root: Path, revision: str) -> dict:
             raise ValueError(f"Git path cannot be verified: {path!r}")
         data = git_output(root, "cat-file", "blob", oid.decode("ascii"))
         entries.append(manifest_entry_bytes(path, data, mode == b"100755"))
+    if remaining:
+        raise ValueError(f"selected paths not found in commit: {', '.join(sorted(remaining))}")
     if not entries:
         raise ValueError("no files selected")
     entries.sort(key=lambda e: e["path"])
@@ -410,8 +431,10 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         print(f"error: root is not a directory: {root}", file=sys.stderr)
         return 2
     try:
+        if args.files_from and args.files:
+            raise ValueError("--files cannot be combined with --files-from")
         if args.git_commit is not None:
-            manifest = build_commit_manifest(root, args.git_commit)
+            manifest = build_commit_manifest(root, args.git_commit, args.files)
         else:
             if args.files_from:
                 files = list_files_from_git(root, args.files_from)
@@ -593,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument("--git-commit", metavar="REV", help="build from committed Git blobs at REV")
     selection.add_argument("--files-from", choices=["git-tree"], default=None,
                        help="take file list from git ls-tree HEAD")
-    selection.add_argument("--files", nargs="*", default=None, help="explicit files (relative to root)")
+    p_man.add_argument("--files", nargs="+", default=None, help="explicit files (relative to root)")
     p_man.add_argument("--out", default=None, help="output file (default: stdout)")
     p_man.set_defaults(func=cmd_manifest)
 

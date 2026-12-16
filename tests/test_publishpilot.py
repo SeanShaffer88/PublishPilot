@@ -411,7 +411,7 @@ class CommitManifestTests(TempDirCase):
         self.write("a", b"x")
         self.git("add", "a")
         self.commit("first")
-        for args in (("--git-commit", "bad-ref"), ("--git-commit", "HEAD", "--files", "a")):
+        for args in (("--git-commit", "bad-ref"), ("--files-from", "git-tree", "--files", "a")):
             proc = self.cli("manifest", "--root", self.root, *args)
             self.assertEqual(proc.returncode, 2)
             self.assertNotIn("Traceback", proc.stderr)
@@ -419,6 +419,38 @@ class CommitManifestTests(TempDirCase):
         proc = self.cli("manifest", "--root", self.root / "sub", "--git-commit", "HEAD")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("repository root", proc.stderr)
+
+    def test_selected_commit_paths_are_exact_and_fail_closed(self):
+        self.write("dir/a space.txt", b"a\n")
+        self.write("dir/b.txt", b"b\n")
+        self.git("add", "--all")
+        commit = self.commit("first")
+        self.write("dir/a space.txt", b"changed")
+        proc = self.cli("manifest", "--root", self.root, "--git-commit", commit,
+                        "--files", "dir/a space.txt")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        entries = json.loads(proc.stdout)["files"]
+        self.assertEqual([e["path"] for e in entries], ["dir/a space.txt"])
+        self.assertEqual(entries[0]["sha256"], pp.sha256_hex(b"a\n"))
+        for paths in (("missing",), ("dir",), ("../dir/b.txt",),
+                      ("dir/b.txt", "dir/b.txt"), ("dir/b.txt", "missing")):
+            proc = self.cli("manifest", "--root", self.root, "--git-commit", commit,
+                            "--files", *paths)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+    def test_selecting_regular_files_skips_unselected_special_entries(self):
+        self.write("a", b"x")
+        self.git("add", "a")
+        blob = self.git("hash-object", "-w", "a").decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "120000", blob, "link")
+        self.commit("special")
+        proc = self.cli("manifest", "--root", self.root, "--git-commit", "HEAD", "--files", "a")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([e["path"] for e in json.loads(proc.stdout)["files"]], ["a"])
+        proc = self.cli("manifest", "--root", self.root, "--git-commit", "HEAD", "--files", "link")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unsupported Git tree entry", proc.stderr)
 
     def test_symlink_and_submodule_are_refused(self):
         self.write("a", b"x")
@@ -433,6 +465,37 @@ class CommitManifestTests(TempDirCase):
             self.assertIn("unsupported Git tree entry", proc.stderr)
             self.git("update-index", "--force-remove", "special")
             self.commit("remove special")
+
+
+class PrivateSmokeTests(TempDirCase):
+    def test_smoke_builds_expected_manifest_and_uses_strict_commit(self):
+        from scripts import private_smoke
+        fixture = self.write("fixture", b"expected bytes\r\n")
+        seen = {}
+        def fake_main(args):
+            seen["args"] = args
+            manifest = json.loads(Path(args[args.index("--manifest") + 1]).read_text())
+            seen["manifest"] = manifest
+            return 0
+        with patch.object(pp, "main", side_effect=fake_main):
+            status = private_smoke.main(["--owner", "o", "--repo", "r", "--commit", "a" * 40,
+                                         "--path", "sub/fixture", "--file", str(fixture),
+                                         "--token-env", "TOKEN_NAME"])
+        self.assertEqual(status, 0)
+        self.assertEqual(seen["manifest"]["files"][0]["sha256"], pp.sha256_hex(b"expected bytes\r\n"))
+        self.assertEqual(seen["manifest"]["files"][0]["path"], "sub/fixture")
+        self.assertIn("--strict", seen["args"])
+        self.assertIn("TOKEN_NAME", seen["args"])
+        self.assertFalse(Path(seen["args"][seen["args"].index("--manifest") + 1]).exists())
+
+    def test_smoke_rejects_bad_path_without_network(self):
+        from scripts import private_smoke
+        fixture = self.write("fixture", b"hello")
+        with patch.object(pp, "main") as verify, contextlib.redirect_stderr(io.StringIO()):
+            status = private_smoke.main(["--owner", "o", "--repo", "r", "--commit", "a" * 40,
+                                         "--path", "../bad", "--file", str(fixture), "--token-env", "TOKEN_NAME"])
+        self.assertEqual(status, 2)
+        verify.assert_not_called()
 
 
 if __name__ == "__main__":

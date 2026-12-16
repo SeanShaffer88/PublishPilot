@@ -26,3 +26,10 @@ jobs:
           python -m publishpilot verify --help
       - name: Self-check
         run: python publishpilot.py check publishpilot.py README.md
+      - name: Install and smoke-test packaged CLI
+        run: |
+          python -m venv "$RUNNER_TEMP/publishpilot-venv"
+          "$RUNNER_TEMP/publishpilot-venv/bin/python" -m pip install .
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/publishpilot-venv/bin/python" -c 'import importlib.metadata as m, publishpilot, subprocess; assert m.version("publishpilot") == publishpilot.__version__; assert subprocess.check_output(["publishpilot-venv/bin/publishpilot", "--version"], text=True).strip() == "publishpilot " + publishpilot.__version__'
+          "$RUNNER_TEMP/publishpilot-venv/bin/publishpilot" verify --help

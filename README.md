@@ -56,6 +56,8 @@ python3 publishpilot.py manifest --root /path/to/repo --out manifest.json
 python3 publishpilot.py manifest --root /path/to/repo --files-from git-tree
 # Build from committed blobs and Git modes, regardless of local changes
 python3 publishpilot.py manifest --root /path/to/repo --git-commit HEAD --out committed.json
+# Select exact repository-relative file paths from that commit
+python3 publishpilot.py manifest --root /path/to/repo --git-commit HEAD --files src/app.py README.md
 
 # Verify a published repo against a manifest
 python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO
@@ -98,11 +100,32 @@ its full ID in the manifest's `commit` field. It uses the committed blob bytes
 and Git executable modes, even if files are modified, staged, or missing in the
 working tree. Pass that commit ID explicitly to `verify --commit` for an
 immutable comparison; verify does not automatically select it. `--root` must
-be the repository root. This mode selects the entire tree, cannot be combined
-with `--files` or `--files-from`, and fails on symlinks, submodules, non-UTF-8
-paths, or backslashes in paths rather than silently omitting them. Git LFS files
+be the repository root. By default this mode selects the entire tree; use
+`--files` to select exact repository-relative file paths (not directories, globs,
+or pathspecs). Every selected path must exist exactly once. `--files-from` cannot
+be combined with `--files` or `--git-commit`. Selected symlinks, submodules,
+non-UTF-8 paths, and backslashes in paths cause an error rather than being
+silently omitted; unselected unsupported entries are ignored. Git LFS files
 are represented by their committed pointer blobs, not downloaded LFS objects.
 Manifest generation can hash binary blobs, but `check` remains text-only.
+
+
+### Opt-in live private-repository smoke test
+
+To validate the real GitHub API path, choose a non-sensitive fixture file in a
+private repository and an immutable commit where it exists. Save identical bytes
+locally and supply a read-only token through an environment variable. Then run:
+
+```sh
+python3 scripts/private_smoke.py --owner OWNER --repo REPO --commit FULL_COMMIT_SHA \
+  --path path/to/fixture.txt --file /path/to/local-fixture.txt --token-env GITHUB_TOKEN
+```
+
+The script hashes the local file, writes a temporary one-entry manifest and
+runs strict authenticated verification. It makes a live request to GitHub only
+when explicitly invoked; the ordinary test suite and CI do not require private
+credentials. It reports the usual statuses and exit codes and removes the
+manifest afterward. It does not send the local file contents or token via a URL.
 
 ## Why each rule exists
 
@@ -161,5 +184,9 @@ MIT — see [LICENSE](LICENSE).
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+CI also installs the current checkout into an isolated virtual environment and
+checks the installed CLI and package version. This does not test a published
+release artifact.
 
 </details>
