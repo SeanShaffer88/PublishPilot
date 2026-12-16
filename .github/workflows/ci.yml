@@ -33,3 +33,14 @@ jobs:
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/publishpilot-venv/bin/python" -c 'import importlib.metadata as m, publishpilot, subprocess; assert m.version("publishpilot") == publishpilot.__version__; assert subprocess.check_output(["publishpilot-venv/bin/publishpilot", "--version"], text=True).strip() == "publishpilot " + publishpilot.__version__'
           "$RUNNER_TEMP/publishpilot-venv/bin/publishpilot" verify --help
+
+
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          python-version: '3.12'
+      - name: Run unittest regressions on Windows
+        run: python -m unittest discover -s tests -v

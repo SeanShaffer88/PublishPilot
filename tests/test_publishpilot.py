@@ -278,7 +278,9 @@ class AuditRegressionTests(TempDirCase):
 
     def test_git_names_with_spaces_unicode_and_newlines(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        names = [" leading.txt", "é.txt", "line\nbreak.txt"]
+        names = [" leading.txt", "é.txt"]
+        if os.name != "nt":  # NTFS names cannot contain newline characters.
+            names.append("line\nbreak.txt")
         for name in names:
             self.write(name, b"text")
         subprocess.run(["git", "-C", str(self.root), "add", "--", *names], check=True)
@@ -384,17 +386,31 @@ class CommitManifestTests(TempDirCase):
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", message)
         return self.git("rev-parse", "HEAD").decode().strip()
 
+
+    def git_bytes(self, args, data):
+        return subprocess.run(["git", "-C", str(self.root), *args], input=data,
+                              check=True, capture_output=True).stdout.strip()
+
     def test_commit_blob_data_modes_and_historical_refs(self):
-        self.write("dir/é line\n.txt", b"original\r\n")
-        self.write("script.sh", b"first\n")
-        self.git("add", "--all")
-        self.git("update-index", "--chmod=+x", "script.sh")
-        first = self.commit("first")
-        self.write("script.sh", b"second\n")
-        self.git("add", "--all")
-        self.commit("second")
+        # Build the tree without checking the newline path out to NTFS.
+        path_with_newline = "dir/é line\n.txt"
+        odd_blob = self.git_bytes(["hash-object", "-w", "--stdin"], b"original\r\n")
+        directory = self.git_bytes(["mktree", "-z"],
+                                   b"100644 blob " + odd_blob + b"\t" + "é line\n.txt".encode("utf-8") + b"\0")
+
+        def commit_with_script(data, message, parent=None):
+            script = self.git_bytes(["hash-object", "-w", "--stdin"], data)
+            tree = self.git_bytes(["mktree", "-z"],
+                                  b"040000 tree " + directory + b"\tdir\0"
+                                  + b"100755 blob " + script + b"\tscript.sh\0")
+            parents = ["-p", parent] if parent else []
+            return self.git("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "commit-tree", tree.decode("ascii"), *parents, "-m", message).decode("ascii").strip()
+
+        first = commit_with_script(b"first\n", "first")
+        second = commit_with_script(b"second\n", "second", parent=first)
+        self.git("update-ref", "HEAD", second)
         self.write("script.sh", b"dirty\n")
-        (self.root / "dir/é line\n.txt").unlink()
         proc = self.cli("manifest", "--root", self.root, "--git-commit", first)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         manifest = json.loads(proc.stdout)
@@ -402,7 +418,7 @@ class CommitManifestTests(TempDirCase):
         files = {e["path"]: e for e in manifest["files"]}
         self.assertEqual(files["script.sh"]["sha256"], pp.sha256_hex(b"first\n"))
         self.assertTrue(files["script.sh"]["executable"])
-        self.assertEqual(files["dir/é line\n.txt"]["line_endings"], "CRLF")
+        self.assertEqual(files[path_with_newline]["line_endings"], "CRLF")
         self.assertEqual(files["script.sh"]["blob_sha1"], pp.git_blob_sha1(b"first\n"))
         latest = self.cli("manifest", "--root", self.root, "--git-commit", "HEAD")
         self.assertEqual(json.loads(latest.stdout)["files"][1]["sha256"], pp.sha256_hex(b"second\n"))
