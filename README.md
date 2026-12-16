@@ -127,6 +127,13 @@ when explicitly invoked; the ordinary test suite and CI do not require private
 credentials. It reports the usual statuses and exit codes and removes the
 manifest afterward. It does not send the local file contents or token via a URL.
 
+**Live verification (2026-12-16, v0.4.0).** The released smoke test ran locally
+against committed synthetic data in a real private GitHub repository. The
+API returned HTTP 404 without authentication. With authentication, matching
+bytes passed, changed bytes returned `mismatch`, and an absent file returned
+`not_found`. Both failures returned exit code 1 in strict mode. This does not
+verify a hosted private workflow.
+
 ## Why each rule exists
 
 | Rule | Why |
