@@ -1,6 +1,6 @@
 # PublishPilot roadmap
 
-[Latest release](https://github.com/SeanShaffer88/PublishPilot/releases/tag/v0.2.0) · [Usage and limits](README.md)
+[Latest release](https://github.com/SeanShaffer88/PublishPilot/releases/tag/v0.3.0) · [Usage and limits](README.md)
 
 PublishPilot checks text files before a GitHub upload and compares the uploaded bytes against a local manifest. It does not publish files.
 
