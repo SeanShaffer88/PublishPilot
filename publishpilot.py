@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 JSON_SIZE_LIMIT = 105_000
 RAW_BASE_URL = "https://raw.githubusercontent.com"
