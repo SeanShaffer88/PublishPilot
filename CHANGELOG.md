@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-16
+
+- Verify private repositories through the GitHub Contents API with an environment-supplied token; credentials are not forwarded on redirects.
+- Build manifests from committed Git blobs and executable modes with `manifest --git-commit`.
+- Report authenticated HTTP 401/403 responses as `access_denied`; verification JSON counts include this new status.
+- Document permissions, Git tree limitations and API behavior; add regression tests.
+
 ## 0.2.0 - 2026-12-16
 
 - Verify against a full commit SHA, and use `--strict` to fail on deferred or empty checks.

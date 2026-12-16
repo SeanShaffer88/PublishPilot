@@ -30,10 +30,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 JSON_SIZE_LIMIT = 105_000
 RAW_BASE_URL = "https://raw.githubusercontent.com"
+API_BASE_URL = "https://api.github.com"
 
 KNOWN_TEXT_EXTENSIONS = {
     ".py", ".rs", ".js", ".ts", ".tsx", ".jsx", ".c", ".h", ".cpp", ".hpp",
@@ -339,13 +340,17 @@ def manifest_entry(root: Path, path: Path) -> dict:
         rel = str(path.relative_to(root)).replace(os.sep, "/")
     except ValueError:
         rel = path.name
+    return manifest_entry_bytes(rel, data, is_executable(path))
+
+
+def manifest_entry_bytes(rel: str, data: bytes, executable: bool) -> dict:
     return {
         "path": rel,
         "size": len(data),
         "sha256": sha256_hex(data),
         "blob_sha1": git_blob_sha1(data),
         "line_endings": classify_line_endings(data),
-        "executable": is_executable(path),
+        "executable": executable,
     }
 
 
@@ -359,21 +364,64 @@ def build_manifest(root: Path, files: list[Path]) -> dict:
     return {"version": 1, "tool": "publishpilot", "files": entries}
 
 
+def git_output(root: Path, *args: str) -> bytes:
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                              check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("Git command failed; check the repository and commit") from exc
+
+
+def build_commit_manifest(root: Path, revision: str) -> dict:
+    """Read tree entries and bytes from an immutable commit, never the worktree."""
+    top = Path(os.fsdecode(git_output(root, "rev-parse", "--show-toplevel").rstrip(b"\n"))).resolve()
+    if root != top:
+        raise ValueError("--git-commit requires --root to be the repository root")
+    commit = git_output(root, "rev-parse", "--verify", "--end-of-options",
+                        revision + "^{commit}").strip().decode("ascii")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise ValueError("Git returned an invalid commit ID")
+    tree = git_output(root, "ls-tree", "-r", "-z", "--full-tree", commit)
+    entries = []
+    for item in tree.split(b"\0"):
+        if not item:
+            continue
+        meta, name = item.split(b"\t", 1)
+        mode, kind, oid = meta.split(b" ")
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError(f"unsupported Git tree entry (symlink or submodule): {os.fsdecode(name)!r}")
+        try:
+            path = name.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Git paths must be UTF-8 for verification") from exc
+        if "\\" in path:
+            raise ValueError(f"Git path cannot be verified: {path!r}")
+        data = git_output(root, "cat-file", "blob", oid.decode("ascii"))
+        entries.append(manifest_entry_bytes(path, data, mode == b"100755"))
+    if not entries:
+        raise ValueError("no files selected")
+    entries.sort(key=lambda e: e["path"])
+    return {"version": 1, "tool": "publishpilot", "commit": commit, "files": entries}
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     if not root.is_dir():
         print(f"error: root is not a directory: {root}", file=sys.stderr)
         return 2
-    if args.files_from:
-        files = list_files_from_git(root, args.files_from)
-    elif args.files:
-        files = [root / f if not Path(f).is_absolute() else Path(f) for f in args.files]
-    else:
-        files = walk_files(root)
     try:
-        if not files:
-            raise ValueError("no files selected")
-        manifest = build_manifest(root, files)
+        if args.git_commit is not None:
+            manifest = build_commit_manifest(root, args.git_commit)
+        else:
+            if args.files_from:
+                files = list_files_from_git(root, args.files_from)
+            elif args.files:
+                files = [root / f if not Path(f).is_absolute() else Path(f) for f in args.files]
+            else:
+                files = walk_files(root)
+            if not files:
+                raise ValueError("no files selected")
+            manifest = build_manifest(root, files)
         text = json.dumps(manifest, indent=2) + "\n"
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8", newline="\n")
@@ -394,6 +442,42 @@ def fetch_url(url: str, timeout: int = 15) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": f"publishpilot/{__version__}"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward GitHub credentials to a redirect target."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_private_file(owner: str, repo: str, ref: str, path: str, token: str) -> bytes:
+    quoted_path = urllib.parse.quote(path, safe="/")
+    query = urllib.parse.urlencode({"ref": ref})
+    url = (f"{API_BASE_URL}/repos/{urllib.parse.quote(owner, safe='')}/"
+           f"{urllib.parse.quote(repo, safe='')}/contents/{quoted_path}?{query}")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": f"publishpilot/{__version__}",
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.raw+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+    opener = urllib.request.build_opener(NoRedirect())
+    with opener.open(req, timeout=15) as response:
+        return response.read()
+
+
+def verify_private_entry(entry: dict, owner: str, repo: str, ref: str, token: str) -> str:
+    try:
+        data = fetch_private_file(owner, repo, ref, entry["path"], token)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "not_found"
+        if exc.code in (401, 403):
+            return "access_denied"
+        return "deferred"
+    except (OSError, ValueError):
+        return "deferred"
+    return "match" if sha256_hex(data) == entry["sha256"] else "mismatch"
 
 
 def verify_entry(entry: dict, owner: str, repo: str, branch: str, fetcher=fetch_url) -> str:
@@ -440,14 +524,26 @@ def cmd_verify(args: argparse.Namespace) -> int:
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         print(f"error: invalid or unreadable manifest: {exc}", file=sys.stderr)
         return 2
+    token = None
+    if args.token_env is not None:
+        token = os.environ.get(args.token_env)
+        if not token or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+            print(f"error: {args.token_env} must contain a valid GitHub token", file=sys.stderr)
+            return 2
+        if not re.fullmatch(r"[A-Za-z0-9-]+", args.owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", args.repo) or args.repo in (".", ".."):
+            print("error: invalid GitHub owner or repository name", file=sys.stderr)
+            return 2
     json_output = args.json
     if not json_output:
         print(f"{'File':<50} Result")
         print("-" * 70)
-    counts = {"match": 0, "mismatch": 0, "not_found": 0, "deferred": 0}
+    counts = {"match": 0, "mismatch": 0, "not_found": 0, "deferred": 0, "access_denied": 0}
     files = []
     for entry in entries:
-        result = verify_entry(entry, args.owner, args.repo, args.commit or args.branch)
+        if token is not None:
+            result = verify_private_entry(entry, args.owner, args.repo, args.commit or args.branch, token)
+        else:
+            result = verify_entry(entry, args.owner, args.repo, args.commit or args.branch)
         counts[result] += 1
         if json_output:
             files.append({"path": entry["path"], "status": result})
@@ -459,8 +555,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print("-" * 70)
         print(f"{len(entries)} file(s): {counts['match']} match, "
               f"{counts['mismatch']} mismatch, {counts['not_found']} not_found, "
-              f"{counts['deferred']} deferred")
-    return 1 if (counts["mismatch"] or counts["not_found"] or
+              f"{counts['deferred']} deferred, {counts['access_denied']} access_denied")
+    return 1 if (counts["mismatch"] or counts["not_found"] or counts["access_denied"] or
                  (args.strict and (counts["deferred"] or not entries))) else 0
 
 
@@ -493,9 +589,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_man = sub.add_parser("manifest", help="emit a JSON manifest")
     p_man.add_argument("--root", required=True, help="root directory")
-    p_man.add_argument("--files-from", choices=["git-tree"], default=None,
+    selection = p_man.add_mutually_exclusive_group()
+    selection.add_argument("--git-commit", metavar="REV", help="build from committed Git blobs at REV")
+    selection.add_argument("--files-from", choices=["git-tree"], default=None,
                        help="take file list from git ls-tree HEAD")
-    p_man.add_argument("--files", nargs="*", default=None, help="explicit files (relative to root)")
+    selection.add_argument("--files", nargs="*", default=None, help="explicit files (relative to root)")
     p_man.add_argument("--out", default=None, help="output file (default: stdout)")
     p_man.set_defaults(func=cmd_manifest)
 
@@ -506,6 +604,7 @@ def build_parser() -> argparse.ArgumentParser:
     ref = p_ver.add_mutually_exclusive_group()
     ref.add_argument("--branch", default="main", help="branch to verify (default: main)")
     ref.add_argument("--commit", type=commit_sha, help="full 40-character commit SHA")
+    p_ver.add_argument("--token-env", metavar="NAME", help="read a GitHub token from environment variable NAME")
     p_ver.add_argument("--strict", action="store_true", help="fail on deferred or empty verification")
     p_ver.add_argument("--json", action="store_true", help="Emit machine-readable verification results")
     p_ver.set_defaults(func=cmd_verify)
