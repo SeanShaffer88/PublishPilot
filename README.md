@@ -31,10 +31,13 @@ write — *before* you publish, then proves a publish landed by hash read-back.
 - **`manifest`** — JSON manifest per file: repo path, size, SHA-256, correct
   Git blob SHA-1 (`sha1("blob <len>\0" + bytes)`), line-ending type, and
   executable flag. Files are always read as bytes, so line endings are
-  reported as they really are, never translated.
+  reported as they really are, never translated. Optionally build from committed
+  Git blobs instead of working-tree files.
 - **`verify`** — fetches each manifest entry back from
   `raw.githubusercontent.com` and compares SHA-256: `match`, `mismatch`,
-  `not_found` (HTTP 404), or `deferred` (other network failures).
+  `not_found` (HTTP 404), `access_denied` (authenticated HTTP 401/403), or
+  `deferred` (other network failures). Public raw fetching remains the default;
+  authenticated verification uses the GitHub Contents API.
 
 Python 3.10+, standard library only, no dependencies.
 
@@ -51,16 +54,20 @@ python3 publishpilot.py check --root /path/to/repo --files-from git-tree
 # Build a manifest (stdout, or --out to a file)
 python3 publishpilot.py manifest --root /path/to/repo --out manifest.json
 python3 publishpilot.py manifest --root /path/to/repo --files-from git-tree
+# Build from committed blobs and Git modes, regardless of local changes
+python3 publishpilot.py manifest --root /path/to/repo --git-commit HEAD --out committed.json
 
 # Verify a published repo against a manifest
 python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO
 python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO --branch main
 # Pin all reads to one full commit SHA and fail if verification is incomplete
 python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO --commit FULL_COMMIT_SHA --strict
+# Private repository: put a token in an environment variable securely first
+python3 publishpilot.py verify --manifest committed.json --owner OWNER --repo REPO --commit FULL_COMMIT_SHA --token-env GITHUB_TOKEN --strict
 ```
 
 Exit codes: `check` exits 1 on refusals; `verify` exits 1 on mismatches or
-HTTP 404 results. Manifest creation and verification return 2 for invalid input or I/O errors;
+HTTP 404 or authenticated HTTP 401/403 results. Manifest creation and verification return 2 for invalid input or I/O errors;
 `check` reports unreadable files as refusals. With
 `verify --strict`, deferred results and empty manifests also exit 1. Warnings
 do not fail `check` — review them.
@@ -70,7 +77,32 @@ object with per-file findings/status and counts. Manifest output already uses
 JSON. A deferred verification means no proof of the published file was obtained.
 `not_found` means the raw endpoint returned HTTP 404: the file or ref may be
 missing, or the repository may be inaccessible (including private repositories).
-These statuses are not proof that a file was deleted.
+These statuses are not proof that a file was deleted. `access_denied` also
+covers rate limiting (HTTP 403); check token permissions and API limits.
+
+
+## Private repositories and committed manifests
+
+`--token-env NAME` opts into the GitHub Contents API and reads the token from
+an existing environment variable, never from a command-line token value. Use a
+fine-grained token with **Contents: read-only** access to the target repository
+(or an appropriately scoped GitHub App installation token). Supply it through a
+secret manager or CI secret; do not commit it or paste it into command history.
+GitHub may report inaccessible repositories as 404. Authentication failures,
+permission failures and some rate limits may return 401/403 (`access_denied`).
+Redirects are refused rather than forwarding credentials. The Contents API
+supports files up to 100 MB with the raw media type; API rate limits apply.
+
+`manifest --git-commit REV` resolves a local revision to a commit and records
+its full ID in the manifest's `commit` field. It uses the committed blob bytes
+and Git executable modes, even if files are modified, staged, or missing in the
+working tree. Pass that commit ID explicitly to `verify --commit` for an
+immutable comparison; verify does not automatically select it. `--root` must
+be the repository root. This mode selects the entire tree, cannot be combined
+with `--files` or `--files-from`, and fails on symlinks, submodules, non-UTF-8
+paths, or backslashes in paths rather than silently omitting them. Git LFS files
+are represented by their committed pointer blobs, not downloaded LFS objects.
+Manifest generation can hash binary blobs, but `check` remains text-only.
 
 ## Why each rule exists
 
@@ -88,9 +120,10 @@ These statuses are not proof that a file was deleted.
 ## Limitations
 
 - **Text files only.** Binary files are refused by `check`, by design.
-- **`verify` needs network access** to `raw.githubusercontent.com`; without
-  it entries are reported `deferred`. Use `--strict` to fail on deferred results.
-  The raw endpoint is unauthenticated; private repositories may return 404.
+- **`verify` needs network access** to `raw.githubusercontent.com`, or to
+  `api.github.com` with `--token-env`; without it checks are deferred. Use
+  `--strict` to fail on deferred results. Unauthenticated private repositories
+  may return 404.
 - By default `verify` checks the branch tip at each fetch. Use `--commit` with
   a full 40-character commit SHA for a consistent immutable reference.
 - `--files-from git-tree` selects paths from HEAD but reads their **working-tree
@@ -108,8 +141,9 @@ These statuses are not proof that a file was deleted.
   the manifest and verify again.
 - **File too large:** split it into smaller files, run `check` again, and
   publish the parts separately. The limit is for the JSON-encoded content.
-- **Deferred or not found:** check connectivity, repository visibility, ref and
-  path; retry with `--strict`. A deferred result does not prove a match.
+- **Deferred, not found, or access denied:** check connectivity, repository
+  visibility, ref, path, token permissions, and rate limits; retry with `--strict`.
+  A deferred result does not prove a match.
 - **Binary file:** use a binary-capable publishing workflow instead of the
   text preflight.
 

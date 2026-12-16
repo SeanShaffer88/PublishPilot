@@ -213,7 +213,7 @@ class JsonCliTests(TempDirCase):
         with contextlib.redirect_stdout(out), patch.object(pp, "verify_entry", side_effect=("mismatch", "deferred")):
             status = pp.main(["verify", "--json", "--manifest", str(p), "--owner", "owner", "--repo", "repo"])
         self.assertEqual(status, 1)
-        self.assertEqual(json.loads(out.getvalue())["counts"], {"match": 0, "mismatch": 1, "not_found": 0, "deferred": 1})
+        self.assertEqual(json.loads(out.getvalue())["counts"], {"match": 0, "mismatch": 1, "not_found": 0, "deferred": 1, "access_denied": 0})
 
 
 class AuditRegressionTests(TempDirCase):
@@ -296,6 +296,143 @@ class AuditRegressionTests(TempDirCase):
         self.assertEqual(entries[names[0]]["sha256"], pp.sha256_hex(b"modified working tree"))
         (self.root / names[0]).unlink()
         self.assertEqual(self.cli("manifest", "--root", self.root, "--files-from", "git-tree").returncode, 2)
+
+
+class PrivateVerifyTests(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.manifest = self.write("manifest.json", json.dumps({"files": [
+            {"path": "dir/a b.txt", "sha256": pp.sha256_hex(b"hello")}]}).encode())
+        self.args = ["verify", "--manifest", str(self.manifest), "--owner", "owner",
+                     "--repo", "repo", "--commit", "a" * 40, "--token-env", "TEST_PP_TOKEN"]
+
+    def test_authenticated_request_headers_url_and_redirect_policy(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return b"hello"
+        with patch.object(pp.urllib.request, "build_opener") as build:
+            build.return_value.open.return_value = Response()
+            result = pp.fetch_private_file("owner", "repo", "feature/name", "dir/a b.txt", "secret_token")
+            request = build.return_value.open.call_args.args[0]
+            self.assertEqual(result, b"hello")
+            self.assertEqual(request.full_url, "https://api.github.com/repos/owner/repo/contents/dir/a%20b.txt?ref=feature%2Fname")
+            self.assertEqual(request.get_header("Authorization"), "Bearer secret_token")
+            self.assertEqual(request.get_header("Accept"), "application/vnd.github.raw+json")
+            self.assertIsInstance(build.call_args.args[0], pp.NoRedirect)
+            self.assertIsNone(build.call_args.args[0].redirect_request(request, None, 302, "", {}, "https://evil.example/"))
+
+    def test_authenticated_statuses_and_no_token_in_output(self):
+        entry = {"path": "a", "sha256": pp.sha256_hex(b"hello")}
+        for response, expected in [(b"hello", "match"), (b"wrong", "mismatch"),
+                                   (urllib.error.HTTPError("url", 404, "", {}, None), "not_found"),
+                                   (urllib.error.HTTPError("url", 401, "", {}, None), "access_denied"),
+                                   (urllib.error.HTTPError("url", 403, "", {}, None), "access_denied"),
+                                   (urllib.error.HTTPError("url", 302, "", {}, None), "deferred"),
+                                   (OSError("network"), "deferred")]:
+            with patch.object(pp, "fetch_private_file", side_effect=response if isinstance(response, Exception) else None, return_value=response):
+                self.assertEqual(pp.verify_private_entry(entry, "owner", "repo", "main", "secret_token"), expected)
+        for status in ("match", "mismatch", "not_found", "access_denied", "deferred"):
+            out = io.StringIO()
+            with patch.dict(os.environ, {"TEST_PP_TOKEN": "secret_token"}), patch.object(pp, "verify_private_entry", return_value=status) as call, contextlib.redirect_stdout(out):
+                rc = pp.main(self.args + ["--json", "--strict"])
+            self.assertEqual(rc, 0 if status == "match" else 1)
+            self.assertEqual(json.loads(out.getvalue())["files"][0]["status"], status)
+            self.assertNotIn("secret_token", out.getvalue())
+            self.assertEqual(call.call_args.args[-1], "secret_token")
+
+    def test_cli_authenticated_end_to_end_with_mocked_http(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return b"hello"
+        output = io.StringIO()
+        with patch.dict(os.environ, {"TEST_PP_TOKEN": "secret_token"}), \
+             patch.object(pp.urllib.request, "build_opener") as build, \
+             contextlib.redirect_stdout(output):
+            build.return_value.open.return_value = Response()
+            self.assertEqual(pp.main(self.args + ["--json", "--strict"]), 0)
+            request = build.return_value.open.call_args.args[0]
+            self.assertEqual(request.get_header("Authorization"), "Bearer secret_token")
+            self.assertIn("ref=" + "a" * 40, request.full_url)
+            self.assertEqual(json.loads(output.getvalue())["files"][0]["status"], "match")
+            self.assertNotIn("secret_token", output.getvalue())
+
+    def test_token_required_when_requested_and_public_default_unchanged(self):
+        for token in ("", "bad\ntoken"):
+            with patch.dict(os.environ, {"TEST_PP_TOKEN": token}), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(pp.main(self.args), 2)
+                self.assertNotIn(token or "secret_token", err.getvalue())
+        with patch.dict(os.environ, {"TEST_PP_TOKEN": "secret_token"}), patch.object(pp, "verify_entry", return_value="match") as public, patch.object(pp, "verify_private_entry") as private, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pp.main(self.args[:-2]), 0)
+            public.assert_called_once()
+            private.assert_not_called()
+
+
+class CommitManifestTests(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+
+    def cli(self, *args):
+        return subprocess.run([sys.executable, pp.__file__, *map(str, args)], capture_output=True, text=True)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True).stdout
+
+    def commit(self, message):
+        self.git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", message)
+        return self.git("rev-parse", "HEAD").decode().strip()
+
+    def test_commit_blob_data_modes_and_historical_refs(self):
+        self.write("dir/é line\n.txt", b"original\r\n")
+        self.write("script.sh", b"first\n")
+        self.git("add", "--all")
+        self.git("update-index", "--chmod=+x", "script.sh")
+        first = self.commit("first")
+        self.write("script.sh", b"second\n")
+        self.git("add", "--all")
+        self.commit("second")
+        self.write("script.sh", b"dirty\n")
+        (self.root / "dir/é line\n.txt").unlink()
+        proc = self.cli("manifest", "--root", self.root, "--git-commit", first)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        manifest = json.loads(proc.stdout)
+        self.assertEqual(manifest["commit"], first)
+        files = {e["path"]: e for e in manifest["files"]}
+        self.assertEqual(files["script.sh"]["sha256"], pp.sha256_hex(b"first\n"))
+        self.assertTrue(files["script.sh"]["executable"])
+        self.assertEqual(files["dir/é line\n.txt"]["line_endings"], "CRLF")
+        self.assertEqual(files["script.sh"]["blob_sha1"], pp.git_blob_sha1(b"first\n"))
+        latest = self.cli("manifest", "--root", self.root, "--git-commit", "HEAD")
+        self.assertEqual(json.loads(latest.stdout)["files"][1]["sha256"], pp.sha256_hex(b"second\n"))
+
+    def test_invalid_revision_root_and_selection(self):
+        self.write("a", b"x")
+        self.git("add", "a")
+        self.commit("first")
+        for args in (("--git-commit", "bad-ref"), ("--git-commit", "HEAD", "--files", "a")):
+            proc = self.cli("manifest", "--root", self.root, *args)
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn("Traceback", proc.stderr)
+        (self.root / "sub").mkdir()
+        proc = self.cli("manifest", "--root", self.root / "sub", "--git-commit", "HEAD")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("repository root", proc.stderr)
+
+    def test_symlink_and_submodule_are_refused(self):
+        self.write("a", b"x")
+        self.git("add", "a")
+        self.commit("first")
+        blob = self.git("hash-object", "-w", "a").decode().strip()
+        for mode, obj in (("120000", blob), ("160000", self.git("rev-parse", "HEAD").decode().strip())):
+            self.git("update-index", "--add", "--cacheinfo", mode, obj, "special")
+            self.commit("special")
+            proc = self.cli("manifest", "--root", self.root, "--git-commit", "HEAD")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("unsupported Git tree entry", proc.stderr)
+            self.git("update-index", "--force-remove", "special")
+            self.commit("remove special")
 
 
 if __name__ == "__main__":

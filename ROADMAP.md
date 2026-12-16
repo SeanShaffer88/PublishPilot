@@ -10,9 +10,5 @@ PublishPilot checks text files before a GitHub upload and compares the uploaded 
 - Distinguish HTTP 404, mismatches, and deferred checks in text and JSON.
 - Validate manifests and selected files, and handle unusual Git filenames.
 - Document recovery steps for line endings, large files, and deferred checks.
-
-## Next
-
-- Consider authenticated verification for private repositories.
-- Consider an option to build manifests from committed Git blobs rather than
-  working-tree bytes.
+- Verify private repositories with an opt-in environment-supplied token.
+- Build manifests directly from committed Git blobs and modes.
