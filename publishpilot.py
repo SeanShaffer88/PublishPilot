@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 JSON_SIZE_LIMIT = 105_000
 RAW_BASE_URL = "https://raw.githubusercontent.com"
@@ -254,19 +254,18 @@ def check_file(path: Path, display_path: str | None = None) -> dict:
 def list_files_from_git(root: Path, mode: str) -> list[Path]:
     """List tracked files. mode: 'git' (ls-files) or 'git-tree' (ls-tree HEAD)."""
     if mode == "git-tree":
-        cmd = ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "HEAD"]
+        cmd = ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", "HEAD"]
     else:
-        cmd = ["git", "-C", str(root), "ls-files"]
+        cmd = ["git", "-C", str(root), "ls-files", "-z"]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        out = subprocess.run(cmd, capture_output=True, check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"error: failed to list files via git ({mode}): {exc}", file=sys.stderr)
         raise SystemExit(2)
     files = []
-    for line in out.stdout.splitlines():
-        line = line.strip()
-        if line:
-            files.append(root / line)
+    for name in out.stdout.split(b"\0"):
+        if name:
+            files.append(root / os.fsdecode(name))
     return files
 
 
@@ -353,8 +352,9 @@ def manifest_entry(root: Path, path: Path) -> dict:
 def build_manifest(root: Path, files: list[Path]) -> dict:
     entries = []
     for p in files:
-        if p.is_file():
-            entries.append(manifest_entry(root, p))
+        if not p.is_file():
+            raise OSError(f"not a regular file: {p}")
+        entries.append(manifest_entry(root, p))
     entries.sort(key=lambda e: e["path"])
     return {"version": 1, "tool": "publishpilot", "files": entries}
 
@@ -370,13 +370,19 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         files = [root / f if not Path(f).is_absolute() else Path(f) for f in args.files]
     else:
         files = walk_files(root)
-    manifest = build_manifest(root, files)
-    text = json.dumps(manifest, indent=2) + "\n"
-    if args.out:
-        Path(args.out).write_text(text, encoding="utf-8", newline="\n")
-        print(f"wrote {args.out}: {len(manifest['files'])} file(s)")
-    else:
-        sys.stdout.write(text)
+    try:
+        if not files:
+            raise ValueError("no files selected")
+        manifest = build_manifest(root, files)
+        text = json.dumps(manifest, indent=2) + "\n"
+        if args.out:
+            Path(args.out).write_text(text, encoding="utf-8", newline="\n")
+            print(f"wrote {args.out}: {len(manifest['files'])} file(s)")
+        else:
+            sys.stdout.write(text)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot create manifest: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -391,32 +397,57 @@ def fetch_url(url: str, timeout: int = 15) -> bytes:
 
 
 def verify_entry(entry: dict, owner: str, repo: str, branch: str, fetcher=fetch_url) -> str:
-    """Return 'match', 'mismatch', or 'deferred'."""
+    """Return match, mismatch, not_found (HTTP 404), or deferred."""
     path = entry["path"]
     quoted = urllib.parse.quote(path, safe="/")
-    url = f"{RAW_BASE_URL}/{owner}/{repo}/{branch}/{quoted}"
+    url = (f"{RAW_BASE_URL}/{urllib.parse.quote(owner, safe='')}/"
+           f"{urllib.parse.quote(repo, safe='')}/{urllib.parse.quote(branch, safe='/')}/{quoted}")
     try:
         remote = fetcher(url)
-    except Exception:
+    except urllib.error.HTTPError as exc:
+        return "not_found" if exc.code == 404 else "deferred"
+    except (OSError, ValueError):
         return "deferred"
-    return "match" if sha256_hex(remote) == entry.get("sha256") else "mismatch"
+    return "match" if sha256_hex(remote) == entry["sha256"] else "mismatch"
+
+
+def validate_manifest(manifest: object) -> list[dict]:
+    """Validate the data needed for verification before making network requests."""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise ValueError("manifest must be an object with a files array")
+    entries = manifest["files"]
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("each file entry must be an object")
+        path = entry.get("path")
+        digest = entry.get("sha256")
+        if (not isinstance(path, str) or not path or path.startswith("/")
+                or "\\" in path or any(part in ("", ".", "..") for part in path.split("/"))):
+            raise ValueError("each file entry must have a valid relative path")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"invalid sha256 for {path}")
+        if path in seen:
+            raise ValueError(f"duplicate path: {path}")
+        seen.add(path)
+    return entries
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
     try:
         manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"error: cannot read manifest: {exc}", file=sys.stderr)
+        entries = validate_manifest(manifest)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+        print(f"error: invalid or unreadable manifest: {exc}", file=sys.stderr)
         return 2
-    entries = manifest.get("files", [])
-    json_output = getattr(args, "json", False)
+    json_output = args.json
     if not json_output:
         print(f"{'File':<50} Result")
         print("-" * 70)
-    counts = {"match": 0, "mismatch": 0, "deferred": 0}
+    counts = {"match": 0, "mismatch": 0, "not_found": 0, "deferred": 0}
     files = []
     for entry in entries:
-        result = verify_entry(entry, args.owner, args.repo, args.branch)
+        result = verify_entry(entry, args.owner, args.repo, args.commit or args.branch)
         counts[result] += 1
         if json_output:
             files.append({"path": entry["path"], "status": result})
@@ -424,17 +455,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
             print(f"{entry['path']:<50} {result}")
     if json_output:
         print(json.dumps({"version": 1, "files": files, "counts": counts}))
-        return 1 if counts["mismatch"] else 0
-    print("-" * 70)
-    print(f"{len(entries)} file(s): {counts['match']} match, "
-          f"{counts['mismatch']} mismatch, {counts['deferred']} deferred")
-    # Deferred (network) is not a failure; mismatch is.
-    return 1 if counts["mismatch"] else 0
+    else:
+        print("-" * 70)
+        print(f"{len(entries)} file(s): {counts['match']} match, "
+              f"{counts['mismatch']} mismatch, {counts['not_found']} not_found, "
+              f"{counts['deferred']} deferred")
+    return 1 if (counts["mismatch"] or counts["not_found"] or
+                 (args.strict and (counts["deferred"] or not entries))) else 0
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+def commit_sha(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        raise argparse.ArgumentTypeError("commit must be a full 40-character SHA")
+    return value.lower()
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -465,7 +503,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--manifest", required=True, help="manifest JSON file")
     p_ver.add_argument("--owner", required=True)
     p_ver.add_argument("--repo", required=True)
-    p_ver.add_argument("--branch", default="main")
+    ref = p_ver.add_mutually_exclusive_group()
+    ref.add_argument("--branch", default="main", help="branch to verify (default: main)")
+    ref.add_argument("--commit", type=commit_sha, help="full 40-character commit SHA")
+    p_ver.add_argument("--strict", action="store_true", help="fail on deferred or empty verification")
     p_ver.add_argument("--json", action="store_true", help="Emit machine-readable verification results")
     p_ver.set_defaults(func=cmd_verify)
 

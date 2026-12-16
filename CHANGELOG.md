@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 - 2026-12-16
+
+- Verify against a full commit SHA, and use `--strict` to fail on deferred or empty checks.
+- Report HTTP 404 as `not_found` and fail verification; private repositories may also return 404.
+- Reject malformed manifests, missing selected files, and empty manifest selections rather than silently omitting them.
+- Handle unusual Git filenames and document working-tree behavior, troubleshooting, and verification limits.
+- Add regression tests and CI CLI smoke checks.
+
 ## 0.1.1 - 2026-11-28
 
 - Local tools can now read the findings and tell which files were verified, differed, or could not be checked.

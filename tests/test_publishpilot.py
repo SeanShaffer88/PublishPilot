@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -207,12 +208,94 @@ class JsonCliTests(TempDirCase):
         self.assertTrue(any(f["level"] == "refusal" for f in payload["files"][0]["findings"]))
 
     def test_verify_json_distinguishes_deferred_from_mismatch(self):
-        p = self.write("manifest.json", b'{"files":[{"path":"a"},{"path":"b"}]}')
+        p = self.write("manifest.json", json.dumps({"files": [{"path": "a", "sha256": "0" * 64}, {"path": "b", "sha256": "1" * 64}]}).encode())
         out = io.StringIO()
         with contextlib.redirect_stdout(out), patch.object(pp, "verify_entry", side_effect=("mismatch", "deferred")):
             status = pp.main(["verify", "--json", "--manifest", str(p), "--owner", "owner", "--repo", "repo"])
         self.assertEqual(status, 1)
-        self.assertEqual(json.loads(out.getvalue())["counts"], {"match": 0, "mismatch": 1, "deferred": 1})
+        self.assertEqual(json.loads(out.getvalue())["counts"], {"match": 0, "mismatch": 1, "not_found": 0, "deferred": 1})
+
+
+class AuditRegressionTests(TempDirCase):
+    def cli(self, *args):
+        return subprocess.run([sys.executable, pp.__file__, *map(str, args)],
+                              capture_output=True, text=True)
+
+    def test_manifest_missing_and_empty_selection_fail(self):
+        proc = self.cli("manifest", "--root", self.root, "--files", "missing")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a regular file", proc.stderr)
+        proc = self.cli("manifest", "--root", self.root)
+        self.assertEqual(proc.returncode, 2)
+
+    def test_invalid_manifests_fail_without_traceback(self):
+        for value in ([], {}, {"files": [None]}, {"files": [{"path": "../x", "sha256": "0" * 64}]},
+                      {"files": [{"path": "x", "sha256": "bad"}]}):
+            p = self.write("manifest.json", json.dumps(value).encode())
+            proc = self.cli("verify", "--manifest", p, "--owner", "o", "--repo", "r")
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_empty_strict_fails(self):
+        p = self.write("manifest.json", b'{"files": []}')
+        self.assertEqual(self.cli("verify", "--manifest", p, "--owner", "o", "--repo", "r").returncode, 0)
+        self.assertEqual(self.cli("verify", "--manifest", p, "--owner", "o", "--repo", "r", "--strict").returncode, 1)
+
+    def test_404_and_network_errors_are_distinct(self):
+        entry = {"path": "a", "sha256": "0" * 64}
+        def fail(code):
+            def fetch(url):
+                raise urllib.error.HTTPError(url, code, "error", {}, None)
+            return fetch
+        self.assertEqual(pp.verify_entry(entry, "o", "r", "main", fail(404)), "not_found")
+        self.assertEqual(pp.verify_entry(entry, "o", "r", "main", fail(403)), "deferred")
+
+    def test_verify_statuses_text_json_and_strict(self):
+        entries = [{"path": str(i), "sha256": "0" * 64} for i in range(4)]
+        p = self.write("manifest.json", json.dumps({"files": entries}).encode())
+        base = ["verify", "--manifest", str(p), "--owner", "o", "--repo", "r"]
+        for extra in ([], ["--json"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), patch.object(pp, "verify_entry", side_effect=["match", "mismatch", "not_found", "deferred"]):
+                self.assertEqual(pp.main(base + extra), 1)
+            for status in ("match", "mismatch", "not_found", "deferred"):
+                self.assertIn(status, out.getvalue())
+        p.write_text(json.dumps({"files": entries[:1]}))
+        for strict, expected in ((False, 0), (True, 1)):
+            with contextlib.redirect_stdout(io.StringIO()), patch.object(pp, "verify_entry", return_value="deferred"):
+                self.assertEqual(pp.main(base + (["--strict"] if strict else [])), expected)
+
+    def test_commit_pinned_url_and_validation(self):
+        sha = "a" * 40
+        p = self.write("manifest.json", json.dumps({"files": [{"path": "a b", "sha256": pp.sha256_hex(b"ok")}]}).encode())
+        urls = []
+        self.assertEqual(pp.verify_entry({"path": "a b", "sha256": pp.sha256_hex(b"ok")}, "o", "r", sha, lambda url: urls.append(url) or b"ok"), "match")
+        self.assertIn("/" + sha + "/a%20b", urls[0])
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(pp, "verify_entry", return_value="match") as verify:
+            self.assertEqual(pp.main(["verify", "--manifest", str(p), "--owner", "o", "--repo", "r", "--commit", sha]), 0)
+            self.assertEqual(verify.call_args.args[3], sha)
+        self.assertEqual(self.cli("verify", "--manifest", p, "--owner", "o", "--repo", "r", "--commit", "main").returncode, 2)
+
+    def test_git_names_with_spaces_unicode_and_newlines(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        names = [" leading.txt", "é.txt", "line\nbreak.txt"]
+        for name in names:
+            self.write(name, b"text")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", *names], check=True)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "test"], check=True)
+        for mode in ("git", "git-tree"):
+            self.assertEqual({p.relative_to(self.root).as_posix() for p in pp.list_files_from_git(self.root, mode)}, set(names))
+            proc = self.cli("check", "--root", self.root, "--files-from", mode, "--json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual({e["path"] for e in json.loads(proc.stdout)["files"]}, set(names))
+        self.write(names[0], b"modified working tree")
+        proc = self.cli("manifest", "--root", self.root, "--files-from", "git-tree")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        entries = {e["path"]: e for e in json.loads(proc.stdout)["files"]}
+        self.assertEqual(set(entries), set(names))
+        self.assertEqual(entries[names[0]]["sha256"], pp.sha256_hex(b"modified working tree"))
+        (self.root / names[0]).unlink()
+        self.assertEqual(self.cli("manifest", "--root", self.root, "--files-from", "git-tree").returncode, 2)
 
 
 if __name__ == "__main__":

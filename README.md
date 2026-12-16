@@ -33,8 +33,8 @@ write — *before* you publish, then proves a publish landed by hash read-back.
   executable flag. Files are always read as bytes, so line endings are
   reported as they really are, never translated.
 - **`verify`** — fetches each manifest entry back from
-  `raw.githubusercontent.com` and compares SHA-256: `match`, `mismatch`, or
-  `deferred` (network failures are deferred, never a crash).
+  `raw.githubusercontent.com` and compares SHA-256: `match`, `mismatch`,
+  `not_found` (HTTP 404), or `deferred` (other network failures).
 
 Python 3.10+, standard library only, no dependencies.
 
@@ -55,14 +55,22 @@ python3 publishpilot.py manifest --root /path/to/repo --files-from git-tree
 # Verify a published repo against a manifest
 python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO
 python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO --branch main
+# Pin all reads to one full commit SHA and fail if verification is incomplete
+python3 publishpilot.py verify --manifest manifest.json --owner OWNER --repo REPO --commit FULL_COMMIT_SHA --strict
 ```
 
-Exit codes: `check` and `verify` exit 1 on refusals / mismatches, 0 otherwise,
-2 on usage or I/O errors. Warnings do not fail `check` — review them.
+Exit codes: `check` exits 1 on refusals; `verify` exits 1 on mismatches or
+HTTP 404 results. Manifest creation and verification return 2 for invalid input or I/O errors;
+`check` reports unreadable files as refusals. With
+`verify --strict`, deferred results and empty manifests also exit 1. Warnings
+do not fail `check` — review them.
 
 For local AI and scripts, add --json to check and verify to get one JSON
 object with per-file findings/status and counts. Manifest output already uses
 JSON. A deferred verification means no proof of the published file was obtained.
+`not_found` means the raw endpoint returned HTTP 404: the file or ref may be
+missing, or the repository may be inaccessible (including private repositories).
+These statuses are not proof that a file was deleted.
 
 ## Why each rule exists
 
@@ -81,13 +89,29 @@ JSON. A deferred verification means no proof of the published file was obtained.
 
 - **Text files only.** Binary files are refused by `check`, by design.
 - **`verify` needs network access** to `raw.githubusercontent.com`; without
-  it every entry is reported `deferred`, which is not treated as a failure.
-- `verify` checks the branch tip at fetch time; a mismatch can also mean the
-  file changed after the manifest was built.
+  it entries are reported `deferred`. Use `--strict` to fail on deferred results.
+  The raw endpoint is unauthenticated; private repositories may return 404.
+- By default `verify` checks the branch tip at each fetch. Use `--commit` with
+  a full 40-character commit SHA for a consistent immutable reference.
+- `--files-from git-tree` selects paths from HEAD but reads their **working-tree
+  bytes**, not committed blob bytes. Missing selected files cause an error.
+- Manifest generation fails when no files are selected or a selected file is missing.
 - Base64 detection is a heuristic warning, not a proof: a file that genuinely
   *is* base64 data with a text extension will be flagged for a human to confirm.
 - PublishPilot does not publish anything itself. It checks before, and
   verifies after, a publish done by other tooling.
+
+## Troubleshooting
+
+- **Line endings changed:** compare the manifest's `line_endings` with the
+  source and publish bytes without text-mode newline conversion, then rebuild
+  the manifest and verify again.
+- **File too large:** split it into smaller files, run `check` again, and
+  publish the parts separately. The limit is for the JSON-encoded content.
+- **Deferred or not found:** check connectivity, repository visibility, ref and
+  path; retry with `--strict`. A deferred result does not prove a match.
+- **Binary file:** use a binary-capable publishing workflow instead of the
+  text preflight.
 
 ## License
 
