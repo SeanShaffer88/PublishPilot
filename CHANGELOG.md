@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 - 2026-12-16
+
+- Select exact paths when building manifests from committed Git blobs.
+- Add an opt-in live private-repository verification smoke test.
+- Install and smoke-test the packaged CLI in CI.
+- Document the new workflows and update the roadmap.
+
 ## 0.3.0 - 2026-12-16
 
 - Verify private repositories through the GitHub Contents API with an environment-supplied token; credentials are not forwarded on redirects.
